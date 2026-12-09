@@ -267,6 +267,17 @@ class BricksService {
 			'stored'    => $stored,
 		);
 
+		foreach ( $stored as $element ) {
+			$actions = $element['settings']['actions'] ?? null;
+			if ( 'form' === $element['name'] && is_array( $actions ) && in_array( 'save-submission', $actions, true ) ) {
+				$global_settings = get_option( 'bricks_global_settings', [] );
+				if ( empty( $global_settings['saveFormSubmissions'] ) ) {
+					$persistence['warnings'][] = __( 'Bricks → Settings → General → Save form submissions in database is OFF; this action stores nothing until it is on.', 'lc-bricks-mcp' );
+				}
+				break;
+			}
+		}
+
 		return true;
 	}
 
@@ -356,6 +367,10 @@ class BricksService {
 
 		if ( $return_persisted && isset( $persistence['stored'] ) ) {
 			$out['persisted_elements'] = $persistence['stored'];
+		}
+
+		if ( ! empty( $persistence['warnings'] ) ) {
+			$out['warnings'] = $persistence['warnings'];
 		}
 
 		return $out;
@@ -997,6 +1012,11 @@ class BricksService {
 			);
 		}
 
+		$conditions = $this->normalize_template_conditions( is_array( $args['conditions'] ?? null ) ? $args['conditions'] : [] );
+		if ( is_wp_error( $conditions ) ) {
+			return $conditions;
+		}
+
 		$post_data = [
 			'post_title'   => sanitize_text_field( $args['title'] ),
 			'post_type'    => 'bricks_template',
@@ -1037,16 +1057,8 @@ class BricksService {
 		}
 
 		// Set conditions if provided — merge into existing settings to preserve other keys.
-		if ( ! empty( $args['conditions'] ) && is_array( $args['conditions'] ) ) {
-			$this->unhook_bricks_meta_filters();
-			try {
-				$settings               = get_post_meta( $post_id, '_bricks_template_settings', true );
-				$settings               = is_array( $settings ) ? $settings : [];
-				$settings['conditions'] = $args['conditions'];
-				update_post_meta( $post_id, '_bricks_template_settings', $settings );
-			} finally {
-				$this->rehook_bricks_meta_filters();
-			}
+		if ( $conditions ) {
+			$this->write_template_conditions( $post_id, $conditions );
 		}
 
 		return $post_id;
@@ -1185,7 +1197,7 @@ class BricksService {
 		try {
 			$settings = get_post_meta( $new_post_id, '_bricks_template_settings', true );
 			$settings = is_array( $settings ) ? $settings : [];
-			unset( $settings['conditions'] );
+			unset( $settings['conditions'], $settings['templateConditions'] );
 			update_post_meta( $new_post_id, '_bricks_template_settings', $settings );
 		} finally {
 			$this->rehook_bricks_meta_filters();
@@ -1263,7 +1275,7 @@ class BricksService {
 			$tags_terms   = wp_get_object_terms( $post->ID, 'template_tag', [ 'fields' => 'slugs' ] );
 			$bundle_terms = wp_get_object_terms( $post->ID, 'template_bundle', [ 'fields' => 'slugs' ] );
 
-			$templates[] = [
+			$template = [
 				'id'            => $post->ID,
 				'title'         => $post->post_title,
 				'status'        => $post->post_status,
@@ -1275,6 +1287,13 @@ class BricksService {
 				'tags'          => is_array( $tags_terms ) ? $tags_terms : [],
 				'bundles'       => is_array( $bundle_terms ) ? $bundle_terms : [],
 			];
+
+			$warnings = $this->get_template_condition_warnings( $post->ID, $settings );
+			if ( $warnings ) {
+				$template['warnings'] = $warnings;
+			}
+
+			$templates[] = $template;
 		}
 
 		return $templates;
@@ -1331,7 +1350,7 @@ class BricksService {
 			}
 		}
 
-		return [
+		$template = [
 			'id'           => $template_id,
 			'title'        => $post->post_title,
 			'type'         => ! empty( $template_type ) ? $template_type : 'content',
@@ -1340,6 +1359,13 @@ class BricksService {
 			'elements'     => $elements,
 			'classes_used' => array_values( array_unique( $used_class_names ) ),
 		];
+
+		$warnings = $this->get_template_condition_warnings( $template_id, $settings );
+		if ( $warnings ) {
+			$template['warnings'] = $warnings;
+		}
+
+		return $template;
 	}
 
 	/**
@@ -1352,13 +1378,14 @@ class BricksService {
 	 * @return array<int, array{summary: string, raw: array}> Formatted conditions.
 	 */
 	public function format_conditions( mixed $settings ): array {
-		if ( ! is_array( $settings ) || empty( $settings['conditions'] ) || ! is_array( $settings['conditions'] ) ) {
+		$conditions = is_array( $settings ) ? ( $settings['templateConditions'] ?? [] ) : [];
+		if ( ! is_array( $conditions ) ) {
 			return [];
 		}
 
 		$formatted = [];
 
-		foreach ( $settings['conditions'] as $condition ) {
+		foreach ( $conditions as $condition ) {
 			if ( ! is_array( $condition ) ) {
 				continue;
 			}
@@ -1366,10 +1393,11 @@ class BricksService {
 			$main    = $condition['main'] ?? 'unknown';
 			$summary = match ( $main ) {
 				'ids'              => 'Specific posts: ' . implode( ', ', (array) ( $condition['ids'] ?? [] ) ),
-				'postType'         => 'Post type: ' . ( $condition['postType'] ?? 'any' ),
+				'postType'         => 'Post type: ' . implode( ', ', (array) ( $condition['postType'] ?? 'any' ) ),
 				'any'              => 'Entire website',
 				'frontpage'        => 'Front page',
-				'archivePostType'  => 'Archive: ' . ( $condition['archivePostType'] ?? 'any' ),
+				'archiveType'      => 'Archive: ' . implode( ', ', (array) ( $condition['archiveType'] ?? 'any' ) ),
+				'archivePostType'  => 'Archive: ' . implode( ', ', (array) ( $condition['archivePostType'] ?? 'any' ) ),
 				'terms'            => 'Terms: ' . implode( ', ', (array) ( $condition['terms'] ?? [] ) ),
 				default            => 'Condition: ' . $main,
 			};
@@ -1381,6 +1409,27 @@ class BricksService {
 		}
 
 		return $formatted;
+	}
+
+	/**
+	 * Report conditions stored under the legacy MCP key.
+	 *
+	 * @param int   $template_id Template post ID.
+	 * @param mixed $settings    Stored template settings.
+	 * @return string[] Warnings for the caller.
+	 */
+	private function get_template_condition_warnings( int $template_id, mixed $settings ): array {
+		if ( ! is_array( $settings ) || ! array_key_exists( 'conditions', $settings ) || array_key_exists( 'templateConditions', $settings ) ) {
+			return [];
+		}
+
+		return [
+			sprintf(
+				/* translators: %d: Template ID */
+				__( 'Template %d has legacy conditions. Bricks reads templateConditions. Use template_condition set to save the conditions in Bricks format.', 'lc-bricks-mcp' ),
+				$template_id
+			),
+		];
 	}
 
 	/**
@@ -2534,7 +2583,7 @@ class BricksService {
 	 * @param array<int, string> $element_ids Element IDs to apply the class to.
 	 * @return true|\WP_Error True on success, WP_Error on failure.
 	 */
-	public function apply_class_to_elements( int $post_id, string $class_id, array $element_ids ): true|\WP_Error {
+	public function apply_class_to_elements( int $post_id, string $class_id, array $element_ids, ?array &$persistence = null ): true|\WP_Error {
 		$elements = $this->get_elements( $post_id );
 
 		// Build element ID map for validation.
@@ -2574,7 +2623,7 @@ class BricksService {
 			}
 		}
 
-		return $this->save_elements( $post_id, $elements );
+		return $this->save_elements( $post_id, $elements, $persistence );
 	}
 
 	/**
@@ -2589,7 +2638,7 @@ class BricksService {
 	 * @param array<int, string> $element_ids Element IDs to remove the class from.
 	 * @return true|\WP_Error True on success, WP_Error on failure.
 	 */
-	public function remove_class_from_elements( int $post_id, string $class_id, array $element_ids ): true|\WP_Error {
+	public function remove_class_from_elements( int $post_id, string $class_id, array $element_ids, ?array &$persistence = null ): true|\WP_Error {
 		$elements = $this->get_elements( $post_id );
 
 		// Build element ID map for validation.
@@ -2627,7 +2676,7 @@ class BricksService {
 			$elements[ $index ]['settings']['_cssGlobalClasses'] = $current;
 		}
 
-		return $this->save_elements( $post_id, $elements );
+		return $this->save_elements( $post_id, $elements, $persistence );
 	}
 
 	/**
@@ -3347,7 +3396,7 @@ class BricksService {
 			],
 			'postType'        => [
 				'label'        => 'All posts of post type',
-				'score'        => 8,
+				'score'        => 7,
 				'extra_fields' => [
 					'postType' => 'post type slug (e.g., post, page, product)',
 				],
@@ -3484,18 +3533,94 @@ class BricksService {
 			}
 		}
 
-		// Merge conditions into existing settings — preserve all other settings keys.
+		$conditions = $this->normalize_template_conditions( $conditions );
+		if ( is_wp_error( $conditions ) ) {
+			return $conditions;
+		}
+		$this->write_template_conditions( $template_id, $conditions );
+
+		return true;
+	}
+
+	/**
+	 * Save native Bricks conditions while preserving other template settings.
+	 *
+	 * @param int                              $template_id Template post ID.
+	 * @param array<int, array<string, mixed>> $conditions  Normalized condition objects.
+	 */
+	private function write_template_conditions( int $template_id, array $conditions ): void {
 		$this->unhook_bricks_meta_filters();
 		try {
-			$settings               = get_post_meta( $template_id, '_bricks_template_settings', true );
-			$settings               = is_array( $settings ) ? $settings : [];
-			$settings['conditions'] = $conditions;
-			update_post_meta( $template_id, '_bricks_template_settings', $settings );
+			$settings = get_post_meta( $template_id, '_bricks_template_settings', true );
+			$settings = is_array( $settings ) ? $settings : [];
+			unset( $settings['conditions'] );
+			$settings['templateConditions'] = $conditions;
+			update_post_meta( $template_id, '_bricks_template_settings', wp_slash( $settings ) );
 		} finally {
 			$this->rehook_bricks_meta_filters();
 		}
+	}
 
-		return true;
+	/**
+	 * Give condition rows IDs and normalize Bricks multiselect values to lists.
+	 *
+	 * @param array<int, array<string, mixed>> $conditions Condition objects.
+	 * @return array<int, array<string, mixed>>|\WP_Error Native condition rows or invalid term reference.
+	 */
+	private function normalize_template_conditions( array $conditions ): array|\WP_Error {
+		$id_generator = new ElementIdGenerator();
+		$list_fields  = [ 'postType', 'archiveType', 'archivePostTypes', 'ids' ];
+
+		foreach ( $conditions as $index => $condition ) {
+			if ( ! is_array( $condition ) ) {
+				continue;
+			}
+
+			if ( ! is_string( $condition['id'] ?? null ) || '' === $condition['id'] ) {
+				$conditions[ $index ]['id'] = $id_generator->generate_unique( $conditions );
+			}
+
+			foreach ( $list_fields as $field ) {
+				if ( isset( $condition[ $field ] ) ) {
+					$conditions[ $index ][ $field ] = array_values( (array) $condition[ $field ] );
+				}
+			}
+
+			// Bricks 2.3.9 splits these references on :: (database.php:935–937, 1037–1058).
+			foreach ( [ 'terms', 'archiveTerms' ] as $field ) {
+				if ( ! array_key_exists( $field, $condition ) ) {
+					continue;
+				}
+				$terms   = is_array( $condition[ $field ] ) ? $condition[ $field ] : [ $condition[ $field ] ];
+				$pattern = 'archiveTerms' === $field ? '/\A[a-z0-9_-]+::(?:[1-9][0-9]*|all)\z/' : '/\A[a-z0-9_-]+::[1-9][0-9]*\z/';
+				foreach ( $terms as $term_index => $term ) {
+					if ( ! is_string( $term ) || ! preg_match( $pattern, $term ) ) {
+						return new \WP_Error(
+							'invalid_condition_term',
+							sprintf(
+								/* translators: 1: Condition index, 2: Field name, 3: Entry index, 4: Accepted term reference format */
+								__( 'Invalid condition entry at [%1$s].%2$s[%3$s]. Expected %4$s.', 'lc-bricks-mcp' ),
+								$index,
+								$field,
+								$term_index,
+								'archiveTerms' === $field ? 'taxonomy::term_id or taxonomy::all' : 'taxonomy::term_id'
+							)
+						);
+					}
+				}
+				$conditions[ $index ][ $field ] = array_values( $terms );
+			}
+
+			if ( 'ids' === ( $condition['main'] ?? null ) && array_key_exists( 'includeChildren', $condition ) ) {
+				// Bricks checks for the key's presence. Store it only for an enabled alias.
+				if ( true === $condition['includeChildren'] && ! array_key_exists( 'idsIncludeChildren', $condition ) ) {
+					$conditions[ $index ]['idsIncludeChildren'] = true;
+				}
+				unset( $conditions[ $index ]['includeChildren'] );
+			}
+		}
+
+		return array_values( $conditions );
 	}
 
 	/**
@@ -3554,6 +3679,7 @@ class BricksService {
 		// Tracks candidates per template type.
 		// $candidates[$type][] = ['template' => [...], 'score' => int]
 		$candidates = [];
+		$warnings   = [];
 
 		foreach ( $template_query->posts as $tpl_post ) {
 			if ( ! $tpl_post instanceof \WP_Post ) {
@@ -3563,9 +3689,10 @@ class BricksService {
 			$tpl_type     = get_post_meta( $tpl_post->ID, '_bricks_template_type', true );
 			$tpl_type     = ! empty( $tpl_type ) ? (string) $tpl_type : 'content';
 			$tpl_settings = get_post_meta( $tpl_post->ID, '_bricks_template_settings', true );
-			$conditions   = ( is_array( $tpl_settings ) && ! empty( $tpl_settings['conditions'] ) ) ? $tpl_settings['conditions'] : [];
+			$conditions   = is_array( $tpl_settings ) ? ( $tpl_settings['templateConditions'] ?? [] ) : [];
+			$warnings     = array_merge( $warnings, $this->get_template_condition_warnings( $tpl_post->ID, $tpl_settings ) );
 
-			if ( empty( $conditions ) ) {
+			if ( ! is_array( $conditions ) || empty( $conditions ) ) {
 				continue;
 			}
 
@@ -3577,6 +3704,11 @@ class BricksService {
 				}
 
 				$score = $this->evaluate_condition_score( $condition, $post_id, $post_type, $is_front_page, $post_terms );
+
+				// Bricks treats a present exclude checkbox as an exclusion.
+				if ( $score > 0 && isset( $condition['exclude'] ) ) {
+					continue 2;
+				}
 
 				if ( $score > $max_score ) {
 					$max_score = $score;
@@ -3602,6 +3734,9 @@ class BricksService {
 		$resolved = [];
 
 		foreach ( $candidates as $tpl_type => $type_candidates ) {
+		// Bricks scans newest first and overwrites ties in Database::screen_conditions().
+		// Reverse before the stable sort so the last match leads each score group.
+		$type_candidates = array_reverse( $type_candidates );
 			usort( $type_candidates, static fn( array $a, array $b ) => $b['score'] - $a['score'] );
 
 			$resolved[ $tpl_type ] = [
@@ -3610,12 +3745,18 @@ class BricksService {
 			];
 		}
 
-		return [
+		$result = [
 			'post_id'   => $post_id,
 			'post_type' => $post_type,
 			'resolved'  => $resolved,
 			'note'      => 'Resolution shows templates matching this specific post. Archive/search/error templates cannot be resolved by post_id.',
 		];
+
+		if ( $warnings ) {
+			$result['warnings'] = $warnings;
+		}
+
+		return $result;
 	}
 
 	/**
@@ -3641,15 +3782,20 @@ class BricksService {
 				return $is_front_page ? 9 : 0;
 
 			case 'ids':
-				$ids = isset( $condition['ids'] ) && is_array( $condition['ids'] ) ? $condition['ids'] : [];
-				return in_array( $post_id, array_map( 'intval', $ids ), true ) ? 10 : 0;
+				$ids = array_map( 'intval', (array) ( $condition['ids'] ?? [] ) );
+				if ( in_array( $post_id, $ids, true ) ) {
+					return 10;
+				}
+				if ( $ids && isset( $condition['idsIncludeChildren'] ) && array_intersect( $ids, get_post_ancestors( $post_id ) ) ) {
+					return 8;
+				}
+				return 0;
 
 			case 'postType':
-				$required_type = $condition['postType'] ?? '';
-				return $post_type === $required_type ? 8 : 0;
+				return in_array( $post_type, (array) ( $condition['postType'] ?? [] ), true ) ? 7 : 0;
 
 			case 'terms':
-				$required_terms = isset( $condition['terms'] ) && is_array( $condition['terms'] ) ? $condition['terms'] : [];
+				$required_terms = (array) ( $condition['terms'] ?? [] );
 				foreach ( $required_terms as $term_ref ) {
 					if ( in_array( $term_ref, $post_terms, true ) ) {
 						return 8;
@@ -4004,7 +4150,8 @@ class BricksService {
 			$updated_elements[] = $element;
 		}
 
-		$saved = $this->save_elements( $post_id, $updated_elements );
+		$persistence = null;
+		$saved       = $this->save_elements( $post_id, $updated_elements, $persistence );
 		if ( is_wp_error( $saved ) ) {
 			return $saved;
 		}
@@ -4013,7 +4160,7 @@ class BricksService {
 			'removed_element_id' => $element_id,
 			'post_id'            => $post_id,
 			'element_count'      => count( $updated_elements ),
-		];
+		] + array_intersect_key( $persistence, [ 'warnings' => true ] );
 	}
 
 	/**
@@ -4166,7 +4313,8 @@ class BricksService {
 		}
 
 		// Save (validate_element_linkage runs automatically inside save_elements).
-		$saved = $this->save_elements( $post_id, $elements );
+		$persistence = null;
+		$saved       = $this->save_elements( $post_id, $elements, $persistence );
 		if ( is_wp_error( $saved ) ) {
 			return $saved;
 		}
@@ -4185,7 +4333,7 @@ class BricksService {
 			'new_parent'    => $moved_element['parent'],
 			'position'      => $position,
 			'subtree_moved' => ! empty( $moved_element['children'] ),
-		];
+		] + array_intersect_key( $persistence, [ 'warnings' => true ] );
 	}
 
 	/**
@@ -6870,6 +7018,7 @@ class BricksService {
 				'deleteBricksData',
 				'duplicateContent',
 				'searchResultsQueryBricksData',
+				'saveFormSubmissions',
 			],
 			'performance'  => [
 				'disableEmojis',
@@ -7026,6 +7175,13 @@ class BricksService {
 	 * @return array<string, mixed>|\WP_Error Update result or error.
 	 */
 	public function update_page_settings( int $post_id, array $updates ): array|\WP_Error {
+		if ( wp_is_post_revision( $post_id ) ) {
+			return new \WP_Error(
+				'invalid_post',
+				__( 'Page settings cannot be updated on a revision. Use the parent post ID.', 'lc-bricks-mcp' )
+			);
+		}
+
 		$post = get_post( $post_id );
 		if ( ! $post ) {
 			return new \WP_Error(
@@ -7034,17 +7190,17 @@ class BricksService {
 			);
 		}
 
-		$meta_key  = defined( 'BRICKS_DB_PAGE_SETTINGS' ) ? BRICKS_DB_PAGE_SETTINGS : '_bricks_page_settings';
-		$settings  = get_post_meta( $post_id, $meta_key, true );
-		$allowlist = $this->get_page_settings_allowlist();
-
-		if ( ! is_array( $settings ) ) {
-			$settings = [];
+		$meta_key = defined( 'BRICKS_DB_PAGE_SETTINGS' ) ? BRICKS_DB_PAGE_SETTINGS : '_bricks_page_settings';
+		$original = $this->snapshot_page_settings( $post_id, $meta_key );
+		if ( is_wp_error( $original ) ) {
+			return $original;
 		}
-
-		$js_gated_keys   = [ 'customScriptsHeader', 'customScriptsBodyHeader', 'customScriptsBodyFooter' ];
-		$text_fields     = [ 'bodyClasses', 'postTitle', 'documentTitle', 'metaKeywords', 'sharingTitle' ];
-		$textarea_fields = [ 'metaDescription', 'sharingDescription' ];
+		$previous_settings = is_array( $original['value'] ) ? $original['value'] : [];
+		$settings           = $previous_settings;
+		$allowlist          = $this->get_page_settings_allowlist();
+		$js_gated_keys      = [ 'customScriptsHeader', 'customScriptsBodyHeader', 'customScriptsBodyFooter' ];
+		$text_fields        = [ 'bodyClasses', 'postTitle', 'documentTitle', 'metaKeywords', 'sharingTitle' ];
+		$textarea_fields    = [ 'metaDescription', 'sharingDescription' ];
 
 		$rejected      = [];
 		$rejected_keys = [];
@@ -7081,6 +7237,25 @@ class BricksService {
 				continue;
 			}
 
+			$reason = '';
+			if ( 'metaRobots' === $key && ( ! is_array( $value ) || ! array_is_list( $value ) || array_filter( $value, 'is_string' ) !== $value ) ) {
+				$reason = __( 'metaRobots must be a list of strings.', 'lc-bricks-mcp' );
+			} elseif ( 'sharingImage' === $key ) {
+				if ( is_int( $value ) || is_array( $value ) ) {
+					$value = $this->normalize_sharing_image( $value );
+					if ( is_wp_error( $value ) ) {
+						$reason = $value->get_error_message();
+					}
+				} else {
+					$reason = __( 'sharingImage requires an integer attachment ID or an object with an attachment ID.', 'lc-bricks-mcp' );
+				}
+			}
+			if ( '' !== $reason ) {
+				$rejected[]      = [ 'key' => $key, 'reason' => $reason ];
+				$rejected_keys[] = $key;
+				continue;
+			}
+
 			// Sanitize text fields.
 			if ( in_array( $key, $text_fields, true ) && is_string( $value ) ) {
 				$value = sanitize_text_field( $value );
@@ -7103,7 +7278,22 @@ class BricksService {
 			$updated_keys[]   = $key;
 		}
 
-		update_post_meta( $post_id, $meta_key, $settings );
+		if ( $settings !== $previous_settings ) {
+			$written   = maybe_serialize( $settings );
+			$did_write = update_post_meta( $post_id, $meta_key, wp_slash( $settings ) );
+			$stored = $this->read_verified_page_settings( $post_id, $meta_key, $settings, $updated_keys );
+			if ( is_wp_error( $stored ) ) {
+				return $stored;
+			}
+
+			$seo_keys = array_flip( [ 'sharingImage', 'metaRobots', 'documentTitle', 'sharingTitle', 'sharingDescription', 'metaDescription' ] );
+			if ( array_intersect_key( $settings, $seo_keys ) !== array_intersect_key( $previous_settings, $seo_keys ) ) {
+				$render_check = $this->check_page_settings_render( $post_id, $post->post_status, $meta_key, $original, $did_write ? $written : null );
+				if ( is_wp_error( $render_check ) ) {
+					return $render_check;
+				}
+			}
+		}
 
 		// Build warnings.
 		if ( $css_set ) {
@@ -7113,13 +7303,231 @@ class BricksService {
 			$warnings[] = __( 'Custom scripts execute on the frontend. Ensure code is safe and necessary.', 'lc-bricks-mcp' );
 		}
 
-		return [
+		$result = [
 			'post_id'      => $post_id,
-			'settings'     => $settings,
+			'settings'     => $stored ?? $settings,
 			'updated_keys' => $updated_keys,
 			'rejected'     => $rejected,
 			'warnings'     => $warnings,
 		];
+		if ( isset( $render_check ) ) {
+			$result['render_check'] = $render_check;
+		}
+		return $result;
+	}
+
+	/**
+	 * Snapshot the settings row before writing. WordPress would update all duplicates.
+	 *
+	 * @return array{exists: bool, value: mixed}|\WP_Error
+	 */
+	private function snapshot_page_settings( int $post_id, string $meta_key ): array|\WP_Error {
+		wp_cache_delete( $post_id, 'post_meta' );
+		$rows = get_post_meta( $post_id, $meta_key, false );
+		if ( count( $rows ) > 1 ) {
+			return new \WP_Error(
+				'duplicate_page_settings',
+				__( 'The post has multiple Bricks page settings rows. Resolve the duplicate metadata before updating these settings.', 'lc-bricks-mcp' )
+			);
+		}
+		return array( 'exists' => [] !== $rows, 'value' => $rows[0] ?? '' );
+	}
+
+	/**
+	 * Verify the requested settings, including key removals, after a meta write.
+	 *
+	 * @param int      $post_id Post ID.
+	 * @param string   $meta_key Bricks page settings meta key.
+	 * @param array    $expected Settings sent to WordPress.
+	 * @param string[] $keys Accepted settings keys from the request.
+	 * @return array|\WP_Error Persisted settings or a write verification error.
+	 */
+	private function read_verified_page_settings( int $post_id, string $meta_key, array $expected, array $keys ): array|\WP_Error {
+		wp_cache_delete( $post_id, 'post_meta' );
+		$stored      = get_post_meta( $post_id, $meta_key, true );
+		$failed_keys = array();
+		foreach ( $keys as $key ) {
+			if ( ! is_array( $stored ) || array_key_exists( $key, $expected ) !== array_key_exists( $key, $stored ) || ( $expected[ $key ] ?? null ) !== ( $stored[ $key ] ?? null ) ) {
+				$failed_keys[] = $key;
+			}
+		}
+		if ( $failed_keys ) {
+			return new \WP_Error(
+				'page_settings_write_failed',
+				__( 'Some requested page settings differ from the saved values.', 'lc-bricks-mcp' ),
+				array( 'failed_keys' => $failed_keys )
+			);
+		}
+		return $stored;
+	}
+
+	/**
+	 * Check the logged-out render after a Bricks SEO settings write.
+	 *
+	 * @param int                             $post_id     Post ID.
+	 * @param string                          $post_status Post status.
+	 * @param string                          $meta_key    Bricks page settings meta key.
+	 * @param array{exists: bool, value: mixed} $original    Meta before the write.
+	 * @param string|null                     $written     Serialized settings for a confirmed write, or null.
+	 * @return array|\WP_Error Render check result or rollback error.
+	 */
+	private function check_page_settings_render( int $post_id, string $post_status, string $meta_key, array $original, ?string $written ): array|\WP_Error {
+		if ( 'publish' !== $post_status ) {
+			return array( 'status' => 'skipped', 'reason' => __( 'The post is unpublished.', 'lc-bricks-mcp' ), 'http_status' => null );
+		}
+		$permalink     = get_permalink( $post_id );
+		$permalink_key = $permalink ? $this->page_settings_render_url_key( $permalink ) : null;
+		if ( null === $permalink_key ) {
+			return array( 'status' => 'skipped', 'reason' => __( 'The post has no permalink.', 'lc-bricks-mcp' ), 'http_status' => null );
+		}
+
+		$nonce    = wp_generate_password( 8, false );
+		$url      = add_query_arg( 'lcmcp_smoke', $nonce, $permalink );
+		$redirect = null;
+		for ( $hops = 0; ; ++$hops ) {
+			$response = wp_remote_get( $url, array( 'timeout' => 15, 'redirection' => 0, 'cookies' => array() ) );
+			if ( is_wp_error( $response ) ) {
+				return $redirect ?? array( 'status' => 'skipped', 'reason' => __( 'The logged-out render request failed.', 'lc-bricks-mcp' ), 'http_status' => null );
+			}
+
+			$status = (int) wp_remote_retrieve_response_code( $response );
+			if ( ! in_array( $status, array( 300, 301, 302, 303, 307, 308 ), true ) ) {
+				break;
+			}
+
+			$location = wp_remote_retrieve_header( $response, 'location' );
+			$location = is_string( $location ) ? trim( $location ) : '';
+			$redirect = array( 'status' => 'skipped', 'reason' => 'redirected', 'http_status' => $status, 'location' => $location );
+			if ( $hops >= 3 || '' === $location || preg_match( '/[\x00-\x20\x7f]/', $location ) || str_contains( $location, '\\' ) ) {
+				return $redirect;
+			}
+
+			$target = \WP_Http::make_absolute_url( $location, $url );
+			if ( $permalink_key !== $this->page_settings_render_url_key( $target ) ) {
+				return $redirect;
+			}
+			$url = add_query_arg( 'lcmcp_smoke', $nonce, $target );
+		}
+
+		if ( 200 === $status && str_contains( wp_remote_retrieve_body( $response ), '</html>' ) ) {
+			return array( 'status' => 200, 'ok' => true );
+		}
+		if ( 200 !== $status && ( $status < 500 || $status >= 600 ) ) {
+			return array(
+				'status'      => 'skipped',
+				'reason'      => __( 'The HTTP response did not confirm whether the page rendered.', 'lc-bricks-mcp' ),
+				'http_status' => $status ?: null,
+			);
+		}
+
+		if ( null === $written ) {
+			return array( 'status' => $status, 'ok' => false );
+		}
+
+		return $this->rollback_page_settings( $post_id, $meta_key, $original, $written, $status );
+	}
+
+	/**
+	 * Restore the original meta only while the just-saved value is still current.
+	 *
+	 * @param int                             $post_id  Post ID.
+	 * @param string                          $meta_key Bricks page settings meta key.
+	 * @param array{exists: bool, value: mixed} $original Meta before the write.
+	 * @param string                          $written  Serialized settings prepared before the write.
+	 * @param int                             $status   HTTP status that failed the check.
+	 * @return \WP_Error Failed render check with the rollback outcome.
+	 */
+	private function rollback_page_settings( int $post_id, string $meta_key, array $original, string $written, int $status ): \WP_Error {
+		global $wpdb;
+
+		wp_cache_delete( $post_id, 'post_meta' );
+		$rows     = get_post_meta( $post_id, $meta_key, false );
+		$restored = 0;
+		$previous = maybe_serialize( $original['value'] );
+		if ( 1 === count( $rows ) && $written === maybe_serialize( $rows[0] ) ) {
+			// WordPress treats an empty previous value as an unconditional update.
+			// Compare the serialized bytes in the mutation to cover empty settings and later writes.
+			if ( ! $original['exists'] ) {
+				$restored = $wpdb->query(
+					$wpdb->prepare(
+						'DELETE FROM %i WHERE post_id = %d AND BINARY meta_key = %s AND BINARY meta_value = %s LIMIT 1',
+						$wpdb->postmeta,
+						$post_id,
+						$meta_key,
+						$written
+					)
+				);
+			} elseif ( $previous !== $written ) {
+				$restored = $wpdb->query(
+					$wpdb->prepare(
+						'UPDATE %i SET meta_value = %s WHERE post_id = %d AND BINARY meta_key = %s AND BINARY meta_value = %s LIMIT 1',
+						$wpdb->postmeta,
+						$previous,
+						$post_id,
+						$meta_key,
+						$written
+					)
+				);
+			} else {
+				$restored = true;
+			}
+		}
+		wp_cache_delete( $post_id, 'post_meta' );
+		if ( 0 === $restored ) {
+			return new \WP_Error(
+				'render_check_rollback_failed',
+				sprintf(
+					/* translators: %d: HTTP status code. */
+					__( 'The render check failed with HTTP %d. The page settings changed concurrently and were left as they are.', 'lc-bricks-mcp' ),
+					$status
+				)
+			);
+		}
+
+		$rows = get_post_meta( $post_id, $meta_key, false );
+		if ( false === $restored || count( $rows ) !== ( $original['exists'] ? 1 : 0 ) || ( $original['exists'] && $previous !== maybe_serialize( $rows[0] ) ) ) {
+			return new \WP_Error(
+				'render_check_rollback_failed',
+				sprintf(
+					/* translators: %d: HTTP status code. */
+					__( 'The render check failed with HTTP %d and the previous settings could not be restored.', 'lc-bricks-mcp' ),
+					$status
+				)
+			);
+		}
+
+		return new \WP_Error(
+			'render_check_failed',
+			sprintf(
+				/* translators: %d: HTTP status code. */
+				__( 'The render check failed with HTTP %d. The write was reverted.', 'lc-bricks-mcp' ),
+				$status
+			)
+		);
+	}
+
+	/**
+	 * Compare render URLs without the smoke nonce or a trailing slash.
+	 *
+	 * @param string $url Permalink or redirect URL.
+	 * @return array|null URL parts that identify the page, or null for an invalid URL.
+	 */
+	private function page_settings_render_url_key( string $url ): ?array {
+		$parts  = wp_parse_url( $url );
+		$scheme = strtolower( $parts['scheme'] ?? '' );
+		if ( empty( $parts['host'] ) || ! in_array( $scheme, array( 'http', 'https' ), true ) || isset( $parts['user'] ) ) {
+			return null;
+		}
+
+		// Keep other query arguments, such as page_id on plain permalinks.
+		parse_str( $parts['query'] ?? '', $query );
+		unset( $query['lcmcp_smoke'] );
+		ksort( $query );
+		$default_port = 'https' === $scheme ? 443 : 80;
+		$port         = $parts['port'] ?? $default_port;
+		$path         = $parts['path'] ?? '';
+		$path         = str_ends_with( $path, '/' ) ? substr( $path, 0, -1 ) : $path;
+		return array( strtolower( $parts['host'] ), $port === $default_port ? null : $port, $path, $query );
 	}
 
 	/**
@@ -7261,7 +7669,7 @@ class BricksService {
 	 *
 	 * Validates keys against the popup settings allowlist, then merges into
 	 * existing `_bricks_template_settings` — preserving all other keys
-	 * (conditions, headerPosition, etc.). Null value on a key deletes it.
+	 * (templateConditions, headerPosition, etc.). Null value on a key deletes it.
 	 *
 	 * @param int                    $template_id    Template post ID.
 	 * @param array<string, mixed>   $popup_settings Key-value pairs of popup settings.
@@ -7298,14 +7706,16 @@ class BricksService {
 		$allowed_keys = $this->get_popup_settings_allowlist();
 		$unknown      = array_diff( array_keys( $popup_settings ), $allowed_keys );
 		if ( ! empty( $unknown ) ) {
-			return new \WP_Error(
-				'unknown_keys',
-				sprintf(
-					/* translators: %s: Unknown key names */
-					__( 'Unknown popup setting keys: %s', 'lc-bricks-mcp' ),
-					implode( ', ', $unknown )
-				)
+			$message = sprintf(
+				/* translators: %s: Unknown key names */
+				__( 'Unknown popup setting keys: %s', 'lc-bricks-mcp' ),
+				implode( ', ', $unknown )
 			);
+			if ( in_array( 'templateConditions', $unknown, true ) ) {
+				$message .= ' ' . __( 'For templateConditions, use template_condition set.', 'lc-bricks-mcp' );
+			}
+
+			return new \WP_Error( 'unknown_keys', $message );
 		}
 
 		// Read-merge-write pattern — preserve all other settings keys.
@@ -7481,6 +7891,7 @@ class BricksService {
 			'fields'        => array(),
 			'audit'         => array(),
 		);
+		$audit_warnings = array();
 
 		switch ( $plugin ) {
 			case 'yoast':
@@ -7549,19 +7960,37 @@ class BricksService {
 
 			case 'bricks':
 			default:
-				$meta_key = defined( 'BRICKS_DB_PAGE_SETTINGS' ) ? BRICKS_DB_PAGE_SETTINGS : '_bricks_page_settings';
-				$settings = get_post_meta( $post_id, $meta_key, true );
-				$settings = is_array( $settings ) ? $settings : array();
+				$meta_key       = defined( 'BRICKS_DB_PAGE_SETTINGS' ) ? BRICKS_DB_PAGE_SETTINGS : '_bricks_page_settings';
+				$settings       = get_post_meta( $post_id, $meta_key, true );
+				$settings       = is_array( $settings ) ? $settings : array();
+				$robots         = $settings['metaRobots'] ?? null;
+				$robots_display = '';
+				$image          = $settings['sharingImage'] ?? null;
+				if ( is_string( $robots ) ) {
+					$robots_display   = $robots;
+					$audit_warnings[] = __( 'Bricks metaRobots is stored as a string and can break rendering. Save it as a list of strings.', 'lc-bricks-mcp' );
+				} elseif ( is_array( $robots ) ) {
+					$robots_display = implode( ', ', array_filter( $robots, 'is_string' ) );
+				}
+				if ( is_string( $image ) ) {
+					$audit_warnings[] = __( 'Bricks sharingImage is stored as a string and can break rendering. Save it using a media library attachment.', 'lc-bricks-mcp' );
+				}
+				$image_url = is_array( $image ) ? ( $image['url'] ?? '' ) : $image;
 
 				$data['fields'] = array(
 					'title'          => $settings['documentTitle'] ?? '',
 					'description'    => $settings['metaDescription'] ?? '',
 					'keywords'       => $settings['metaKeywords'] ?? '',
-					'robots'         => $settings['metaRobots'] ?? '',
+					'robots'         => $robots_display,
+					'robots_raw'     => $robots,
 					'og_title'       => $settings['sharingTitle'] ?? '',
 					'og_description' => $settings['sharingDescription'] ?? '',
-					'og_image'       => $settings['sharingImage'] ?? '',
+					'og_image'       => is_string( $image_url ) ? $image_url : '',
 				);
+				$dynamic_image = is_array( $image ) ? ( $image['useDynamicData'] ?? '' ) : '';
+				if ( '' === $data['fields']['og_image'] && is_string( $dynamic_image ) && '' !== trim( $dynamic_image ) ) {
+					$data['fields']['og_image_dynamic'] = $dynamic_image;
+				}
 				break;
 		}
 
@@ -7578,18 +8007,68 @@ class BricksService {
 			'description_length' => $desc_len,
 			'description_ok'     => $desc_len >= 120 && $desc_len <= 160,
 			'description_issue'  => 0 === $desc_len ? 'missing' : ( $desc_len < 120 ? 'too_short' : ( $desc_len > 160 ? 'too_long' : null ) ),
-			'has_og_image'       => ! empty( $data['fields']['og_image'] ),
+			'has_og_image'       => ! empty( $data['fields']['og_image'] ) || isset( $data['fields']['og_image_dynamic'] ),
 		);
+		if ( ! empty( $audit_warnings ) ) {
+			$data['audit']['warnings'] = $audit_warnings;
+		}
 
 		return $data;
+	}
+
+	/**
+	 * Resolve a Bricks sharing image to a WordPress library attachment.
+	 *
+	 * @param mixed $value Attachment ID, library URL, or array with an ID.
+	 * @return array|\WP_Error Bricks image object or resolution error.
+	 */
+	private function normalize_sharing_image( mixed $value ): array|\WP_Error {
+		$attachment_id = 0;
+		$id            = is_array( $value ) ? ( $value['id'] ?? null ) : $value;
+		if ( is_int( $id ) ) {
+			$attachment_id = $id;
+		} elseif ( is_string( $id ) && ctype_digit( $id ) ) {
+			$attachment_id = (int) filter_var( ltrim( $id, '0' ), FILTER_VALIDATE_INT );
+		} elseif ( is_string( $value ) && $this->is_absolute_http_url( $value ) ) {
+			$attachment_id = attachment_url_to_postid( $value );
+			if ( ! $attachment_id ) {
+				$original_url = preg_replace( '~^(https?://[^/?#]+/[^?#]*)-(?:\d+x\d+|scaled)(\.[^./?#]+)(?=[?#]|$)~i', '$1$2', $value );
+				if ( is_string( $original_url ) && $original_url !== $value ) {
+					$attachment_id = attachment_url_to_postid( $original_url );
+				}
+			}
+		}
+
+		if ( $attachment_id > 0 && wp_attachment_is_image( $attachment_id ) && wp_get_attachment_image_url( $attachment_id, 'full' ) ) {
+			$image = ( new MediaService() )->build_bricks_image_object( $attachment_id );
+			if ( ! is_wp_error( $image ) && $this->is_absolute_http_url( $image['url'] ) && $this->is_absolute_http_url( $image['full'] ) ) {
+				return $image;
+			}
+		}
+
+		return new \WP_Error(
+			'og_image_unresolvable',
+			__( 'The sharing image could not be resolved to a media library attachment. Sideload it first with media sideload, then pass the attachment ID or its library URL.', 'lc-bricks-mcp' )
+		);
+	}
+
+	/**
+	 * Check for an absolute HTTP(S) URL.
+	 *
+	 * @param string $url URL to check.
+	 * @return bool Whether the URL has an HTTP(S) scheme and a host.
+	 */
+	private function is_absolute_http_url( string $url ): bool {
+		$parts = wp_parse_url( $url );
+		return ! empty( $parts['host'] ) && in_array( strtolower( $parts['scheme'] ?? '' ), array( 'http', 'https' ), true );
 	}
 
 	/**
 	 * Update SEO data via the active SEO plugin.
 	 *
 	 * Writes normalized field names to the correct plugin meta keys. Sanitizes text
-	 * fields via sanitize_text_field() and URL fields via esc_url_raw(). Tracks which
-	 * fields were updated, unsupported, or skipped.
+	 * fields via sanitize_text_field() and URL fields via esc_url_raw(), with Bricks
+	 * sharing images resolved to media attachments. Tracks updated and unsupported fields.
 	 *
 	 * @param int                  $post_id Post ID to update SEO data for.
 	 * @param array<string, mixed> $fields  Normalized SEO field values to write.
@@ -7604,14 +8083,20 @@ class BricksService {
 			);
 		}
 
+		$plugin = $this->detect_seo_plugin();
+		if ( 'bricks' === $plugin && wp_is_post_revision( $post_id ) ) {
+			return new \WP_Error(
+				'invalid_post',
+				__( 'Bricks SEO settings cannot be updated on a revision. Use the parent post ID.', 'lc-bricks-mcp' )
+			);
+		}
+
 		if ( empty( $fields ) ) {
 			return new \WP_Error(
 				'empty_fields',
 				__( 'At least one SEO field must be provided. Accepted: title, description, robots_noindex, robots_nofollow, canonical, og_title, og_description, og_image, twitter_title, twitter_description, twitter_image, focus_keyword.', 'lc-bricks-mcp' )
 			);
 		}
-
-		$plugin = $this->detect_seo_plugin();
 
 		// Accepted normalized field names.
 		$text_fields = array( 'title', 'description', 'og_title', 'og_description', 'twitter_title', 'twitter_description', 'focus_keyword' );
@@ -7627,6 +8112,8 @@ class BricksService {
 			}
 			if ( in_array( $key, $text_fields, true ) ) {
 				$sanitized[ $key ] = sanitize_text_field( (string) $value );
+			} elseif ( 'bricks' === $plugin && 'og_image' === $key ) {
+				$sanitized[ $key ] = $value;
 			} elseif ( in_array( $key, $url_fields, true ) ) {
 				$sanitized[ $key ] = esc_url_raw( (string) $value );
 			} elseif ( in_array( $key, $bool_fields, true ) ) {
@@ -7642,7 +8129,7 @@ class BricksService {
 			'rankmath' => __( 'SEO fields written to Rank Math meta keys. Changes will appear in the Rank Math metabox.', 'lc-bricks-mcp' ),
 			'seopress' => __( 'SEO fields written to SEOPress meta keys. Changes will appear in the SEOPress metabox.', 'lc-bricks-mcp' ),
 			'slimseo'  => __( 'SEO fields written to Slim SEO meta key. Only title, description, and canonical are supported.', 'lc-bricks-mcp' ),
-			'bricks'   => __( 'SEO fields written to Bricks native page settings. Only effective when no SEO plugin is active.', 'lc-bricks-mcp' ),
+			'bricks'   => __( 'SEO fields written to Bricks native page settings. Only effective when no SEO plugin is active. In Bricks native SEO, title sets documentTitle (Bricks appends " – <site name>" except on the static front page), and og:title and og:description come from sharingTitle and sharingDescription, respectively.', 'lc-bricks-mcp' ),
 		);
 
 		switch ( $plugin ) {
@@ -7796,8 +8283,19 @@ class BricksService {
 			case 'bricks':
 			default:
 				$meta_key = defined( 'BRICKS_DB_PAGE_SETTINGS' ) ? BRICKS_DB_PAGE_SETTINGS : '_bricks_page_settings';
-				$settings = get_post_meta( $post_id, $meta_key, true );
-				$settings = is_array( $settings ) ? $settings : array();
+				$original = $this->snapshot_page_settings( $post_id, $meta_key );
+				if ( is_wp_error( $original ) ) {
+					return $original;
+				}
+				$settings = is_array( $original['value'] ) ? $original['value'] : array();
+
+				if ( array_key_exists( 'og_image', $sanitized ) ) {
+					$image = $this->normalize_sharing_image( $sanitized['og_image'] );
+					if ( is_wp_error( $image ) ) {
+						return $image;
+					}
+					$sanitized['og_image'] = $image;
+				}
 
 				$bricks_map = array(
 					'title'          => 'documentTitle',
@@ -7806,6 +8304,7 @@ class BricksService {
 					'og_description' => 'sharingDescription',
 					'og_image'       => 'sharingImage',
 				);
+				$requested_keys = array_values( array_intersect_key( $bricks_map, $sanitized ) );
 
 				foreach ( $bricks_map as $field => $settings_key ) {
 					if ( array_key_exists( $field, $sanitized ) ) {
@@ -7814,31 +8313,41 @@ class BricksService {
 					}
 				}
 
-				// Bricks robots: map booleans to metaRobots string.
-				if ( array_key_exists( 'robots_noindex', $sanitized ) || array_key_exists( 'robots_nofollow', $sanitized ) ) {
-					$robots_parts = array();
-					$noindex      = $sanitized['robots_noindex'] ?? false;
-					$nofollow     = $sanitized['robots_nofollow'] ?? false;
-
-					if ( $noindex ) {
-						$robots_parts[] = 'noindex';
+				$robots_map     = array( 'robots_noindex' => 'noindex', 'robots_nofollow' => 'nofollow' );
+				$robots_updates = array_intersect_key( $robots_map, $sanitized );
+				if ( ! empty( $robots_updates ) ) {
+					$requested_keys[] = 'metaRobots';
+					$robots = $settings['metaRobots'] ?? array();
+					if ( is_string( $robots ) ) {
+						$robots = preg_split( '/\s*,\s*/', trim( $robots ), -1, PREG_SPLIT_NO_EMPTY );
 					}
-					if ( $nofollow ) {
-						$robots_parts[] = 'nofollow';
+					$robots = is_array( $robots ) ? array_filter( $robots, 'is_string' ) : array();
+					foreach ( $robots_updates as $field => $directive ) {
+						if ( ! $sanitized[ $field ] ) {
+							$robots = array_diff( $robots, array( $directive ) );
+						} elseif ( ! in_array( $directive, $robots, true ) ) {
+							$robots[] = $directive;
+						}
+						$updated[] = $field;
 					}
-
-					$settings['metaRobots'] = implode( ', ', $robots_parts );
-
-					if ( array_key_exists( 'robots_noindex', $sanitized ) ) {
-						$updated[] = 'robots_noindex';
-					}
-					if ( array_key_exists( 'robots_nofollow', $sanitized ) ) {
-						$updated[] = 'robots_nofollow';
+					if ( empty( $robots ) ) {
+						unset( $settings['metaRobots'] );
+					} else {
+						$settings['metaRobots'] = array_values( $robots );
 					}
 				}
 
 				if ( ! empty( $updated ) ) {
-					update_post_meta( $post_id, $meta_key, $settings );
+					$written   = maybe_serialize( $settings );
+					$did_write = update_post_meta( $post_id, $meta_key, wp_slash( $settings ) );
+					$stored = $this->read_verified_page_settings( $post_id, $meta_key, $settings, $requested_keys );
+					if ( is_wp_error( $stored ) ) {
+						return $stored;
+					}
+					$render_check = $this->check_page_settings_render( $post_id, $post->post_status, $meta_key, $original, $did_write ? $written : null );
+					if ( is_wp_error( $render_check ) ) {
+						return $render_check;
+					}
 				}
 
 				// Bricks unsupported fields.
@@ -7851,23 +8360,29 @@ class BricksService {
 				break;
 		}
 
-		return array(
+		$result = array(
 			'post_id'             => $post_id,
 			'seo_plugin'          => $plugin,
 			'updated_fields'      => array_unique( $updated ),
 			'unsupported_fields'  => $unsupported,
 			'note'                => $plugin_notes[ $plugin ] ?? '',
 		);
+		if ( isset( $render_check ) ) {
+			$result['stored']       = $stored;
+			$result['render_check'] = $render_check;
+		}
+		return $result;
 	}
 
 	/**
-	 * Export a single template as Bricks-compatible JSON.
+	 * Export a single template as JSON data for Bricks or MCP import.
 	 *
-	 * @param int  $template_id    Template post ID.
+	 * @param int  $template_id     Template post ID.
 	 * @param bool $include_classes Whether to include referenced global classes.
+	 * @param bool $portable        Whether to encode self-references for the MCP importer.
 	 * @return array<string, mixed>|\WP_Error Export data or error.
 	 */
-	public function export_template( int $template_id, bool $include_classes = false ): array|\WP_Error {
+	public function export_template( int $template_id, bool $include_classes = false, bool $portable = false ): array|\WP_Error {
 		$post = get_post( $template_id );
 
 		if ( ! $post || 'bricks_template' !== $post->post_type ) {
@@ -7881,17 +8396,27 @@ class BricksService {
 			);
 		}
 
-		$content = get_post_meta( $template_id, $this->resolve_elements_meta_key( $template_id ), true ) ?: array();
+		$source      = $portable ? $template_id : '@self';
+		$replacement = $portable ? '@self' : $template_id;
+		$content     = get_post_meta( $template_id, $this->resolve_elements_meta_key( $template_id ), true ) ?: array();
+		if ( is_array( $content ) ) {
+			$content = $this->remap_element_popup_references( $content, $source, $replacement );
+		}
 
 		$template_type_key = defined( 'BRICKS_DB_TEMPLATE_TYPE' ) ? BRICKS_DB_TEMPLATE_TYPE : '_bricks_template_type';
 		$page_settings_key = defined( 'BRICKS_DB_PAGE_SETTINGS' ) ? BRICKS_DB_PAGE_SETTINGS : '_bricks_page_settings';
+		$template_settings = get_post_meta( $template_id, '_bricks_template_settings', true ) ?: array();
+
+		if ( is_array( $template_settings['template_interactions'] ?? null ) ) {
+			$template_settings['template_interactions'] = $this->remap_popup_references( $template_settings['template_interactions'], $source, $replacement );
+		}
 
 		$export = array(
 			'title'            => get_the_title( $template_id ),
 			'templateType'     => get_post_meta( $template_id, $template_type_key, true ) ?: '',
 			'content'          => $content,
 			'pageSettings'     => get_post_meta( $template_id, $page_settings_key, true ) ?: array(),
-			'templateSettings' => get_post_meta( $template_id, '_bricks_template_settings', true ) ?: array(),
+			'templateSettings' => $template_settings,
 		);
 
 		if ( $include_classes && is_array( $content ) && ! empty( $content ) ) {
@@ -7916,6 +8441,141 @@ class BricksService {
 		}
 
 		return $export;
+	}
+
+	/**
+	 * Rewrite a template reference in the interactions on a flat element tree.
+	 *
+	 * @param array<int, array<string, mixed>> $elements    Template content.
+	 * @param int|string                       $source      Template ID or @self.
+	 * @param int|string                       $replacement Template ID or @self.
+	 * @return array<int, array<string, mixed>> Updated template content.
+	 */
+	private function remap_element_popup_references( array $elements, int|string $source, int|string $replacement ): array {
+		foreach ( $elements as $index => $element ) {
+			$interactions = $element['settings']['_interactions'] ?? null;
+			if ( is_array( $interactions ) ) {
+				$elements[ $index ]['settings']['_interactions'] = $this->remap_popup_references( $interactions, $source, $replacement );
+			}
+		}
+
+		return $elements;
+	}
+
+	/**
+	 * Rewrite a template reference in a Bricks interaction repeater.
+	 *
+	 * @param array<int, array<string, mixed>> $interactions Element or template interactions.
+	 * @param int|string                       $source       Template ID or @self.
+	 * @param int|string                       $replacement  Template ID or @self.
+	 * @return array<int, array<string, mixed>> Updated interactions.
+	 */
+	private function remap_popup_references( array $interactions, int|string $source, int|string $replacement ): array {
+		foreach ( $interactions as $index => $interaction ) {
+			$template_id = $interaction['templateId'] ?? null;
+			if ( $source === $template_id || (string) $source === $template_id ) {
+				$interactions[ $index ]['templateId'] = $replacement;
+			}
+		}
+
+		return $interactions;
+	}
+
+	/**
+	 * Retain non-executable interaction rows when Dangerous Actions is disabled.
+	 *
+	 * @param mixed  $interactions  Imported interaction repeater.
+	 * @param string $setting_path  Location of the repeater in the import.
+	 * @param array  $dropped_paths Receives paths and reasons for discarded rows and fields.
+	 * @return array Retained rows in their original order.
+	 */
+	private function filter_import_interactions( mixed $interactions, string $setting_path, array &$dropped_paths ): array {
+		if ( ! is_array( $interactions ) ) {
+			$dropped_paths[] = [ 'path' => $setting_path, 'reason' => 'invalid_repeater' ];
+			return [];
+		}
+
+		// Bricks 2.3.9 frontend.js:9638–9850, 9936–10025. Animation writes only fixed attribute names.
+		$action_fields = [
+			'show'            => [ 'popupContextId', 'popupContextType' ],
+			'hide'            => [],
+			'setAttribute'    => [ 'actionAttributeKey', 'actionAttributeValue' ],
+			'removeAttribute' => [ 'actionAttributeKey', 'actionAttributeValue' ],
+			'toggleAttribute' => [ 'actionAttributeKey', 'actionAttributeValue' ],
+			'scrollTo'        => [ 'scrollToOffset', 'scrollToDelay' ],
+			'startAnimation'  => [ 'animationType', 'animationDelay', 'animationDuration', 'popupContextId', 'popupContextType' ],
+		];
+		$shared_fields = [
+			'id', 'trigger', 'action', 'target', 'targetSelector', 'templateId', 'offCanvasSelector',
+			'disablePreventDefault', 'runOnce', 'delay', 'scrollOffset', 'rootMargin',
+			'animationId', 'ajaxQueryId', 'filterElementId', 'formId',
+			'interactionConditions', 'interactionConditionsRelation',
+		];
+
+		$retained = [];
+		foreach ( $interactions as $index => $interaction ) {
+			$path   = $setting_path . '.' . $index;
+			$action = is_array( $interaction ) ? ( $interaction['action'] ?? null ) : null;
+			if ( ! is_string( $action ) || ! isset( $action_fields[ $action ] ) ) {
+				$dropped_paths[] = [ 'path' => $path, 'reason' => 'unsupported_action' ];
+				continue;
+			}
+
+			$allowed = array_flip( array_merge( $shared_fields, $action_fields[ $action ] ) );
+			$row     = array_intersect_key( $interaction, $allowed );
+			if ( $this->has_import_interaction_dynamic_tag( $row ) ) {
+				$dropped_paths[] = [ 'path' => $path, 'reason' => 'dynamic_tag' ];
+				continue;
+			}
+
+			if ( in_array( 'actionAttributeKey', $action_fields[ $action ], true ) && ! $this->is_safe_import_attribute( $row['actionAttributeKey'] ?? null ) ) {
+				$dropped_paths[] = [ 'path' => $path, 'reason' => 'unsafe_attribute' ];
+				continue;
+			}
+
+			$element = [ 'settings' => [ '_interactions' => [ $row ] ] ];
+			if ( $this->element_policy->changed_executable_payloads( [ $element ], [] ) ) {
+				$dropped_paths[] = [ 'path' => $path, 'reason' => 'executable_payload' ];
+				continue;
+			}
+
+			foreach ( array_keys( array_diff_key( $interaction, $allowed ) ) as $field ) {
+				$dropped_paths[] = [ 'path' => $path . '.' . $field, 'reason' => 'unused_field' ];
+			}
+			$retained[] = $row;
+		}
+
+		return $retained;
+	}
+
+	/** Detect dynamic tag syntax in the same string values Bricks can render recursively. */
+	private function has_import_interaction_dynamic_tag( array $fields ): bool {
+		foreach ( $fields as $value ) {
+			if ( is_array( $value ) && $this->has_import_interaction_dynamic_tag( $value ) ) {
+				return true;
+			}
+			// Bricks 2.3.9 dynamic-data/providers.php:304 defines the tag syntax.
+			if ( is_string( $value ) && preg_match( '/{([\wÀ-ÖØ-öø-ÿ\-\s\.\/:\(\)\'@|,$%#!+=<>&~\[\];?\\\]+)}/u', $value ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/** Limit attribute mutations to static presentation and accessibility names. */
+	private function is_safe_import_attribute( mixed $attribute ): bool {
+		if ( ! is_string( $attribute ) ) {
+			return false;
+		}
+
+		// Other names can change URLs, write scripts, or configure Bricks behaviors.
+		$allowed   = [
+			'class', 'title', 'role', 'tabindex', 'hidden', 'inert', 'open',
+			'disabled', 'checked', 'readonly', 'required', 'selected', 'data-state',
+		];
+		$attribute = strtolower( $attribute );
+		return in_array( $attribute, $allowed, true ) || 1 === preg_match( '/\Aaria-[a-z][a-z0-9-]*\z/', $attribute );
 	}
 
 	/**
@@ -7955,6 +8615,14 @@ class BricksService {
 			);
 		}
 
+		if ( is_array( $data['templateSettings'] ?? null ) && is_array( $data['templateSettings']['templateConditions'] ?? null ) ) {
+			$conditions = $this->normalize_template_conditions( $data['templateSettings']['templateConditions'] );
+			if ( is_wp_error( $conditions ) ) {
+				return $conditions;
+			}
+			$data['templateSettings']['templateConditions'] = $conditions;
+		}
+
 		$is_flat = $this->normalizer->is_flat_format( $data['content'] );
 		if ( $is_flat ) {
 			$linkage = $this->validate_element_linkage( $data['content'] );
@@ -7969,6 +8637,21 @@ class BricksService {
 		$content = $this->normalizer->normalize( $data['content'] );
 		if ( $is_flat ) {
 			$content = $this->normalizer->regenerate_flat_ids( $content );
+		}
+
+		$allow_executable     = $this->is_dangerous_actions_enabled();
+		$dropped_interactions = [];
+		if ( ! $allow_executable ) {
+			foreach ( $content as $index => $element ) {
+				$settings = $element['settings'] ?? [];
+				if ( is_array( $settings ) && array_key_exists( '_interactions', $settings ) ) {
+					$content[ $index ]['settings']['_interactions'] = $this->filter_import_interactions(
+						$settings['_interactions'],
+						'content.' . $index . '.settings._interactions',
+						$dropped_interactions
+					);
+				}
+			}
 		}
 
 		$template_id = wp_insert_post(
@@ -8000,6 +8683,7 @@ class BricksService {
 			$this->rehook_bricks_meta_filters();
 		}
 
+		$content     = $this->remap_element_popup_references( $content, '@self', $template_id );
 		$persistence = null;
 		$saved       = $this->save_elements( $template_id, $content, $persistence );
 		if ( is_wp_error( $saved ) ) {
@@ -8013,7 +8697,7 @@ class BricksService {
 		if ( ! empty( $data['pageSettings'] ) && is_array( $data['pageSettings'] ) ) {
 			$js_gated_keys = array( 'customScriptsHeader', 'customScriptsBodyHeader', 'customScriptsBodyFooter' );
 			$page_settings = $data['pageSettings'];
-			if ( ! $this->is_dangerous_actions_enabled() ) {
+			if ( ! $allow_executable ) {
 				$stripped_js_keys = array_values( array_intersect( array_keys( $page_settings ), $js_gated_keys ) );
 				$page_settings    = array_diff_key( $page_settings, array_flip( $js_gated_keys ) );
 			}
@@ -8021,6 +8705,7 @@ class BricksService {
 		}
 
 		// Save template settings if provided (allowlisted keys only).
+		$dropped_template_settings = array();
 		if ( ! empty( $data['templateSettings'] ) && is_array( $data['templateSettings'] ) ) {
 			$allowed_template_keys = array(
 				'templateConditions',
@@ -8029,37 +8714,78 @@ class BricksService {
 				'templateOrder',
 				'templateIncludeChildren',
 			);
-			$safe_settings         = array_intersect_key(
-				$data['templateSettings'],
-				array_flip( $allowed_template_keys )
-			);
+			if ( 'popup' === $template_type ) {
+				$allowed_template_keys = array_merge( $allowed_template_keys, $this->get_popup_settings_allowlist() );
+			}
+
+			$allowed                   = array_flip( $allowed_template_keys );
+			$safe_settings             = array_intersect_key( $data['templateSettings'], $allowed );
+			$dropped_template_settings = array_keys( array_diff_key( $data['templateSettings'], $allowed ) );
+
 			if ( ! empty( $safe_settings ) ) {
-				update_post_meta( $template_id, '_bricks_template_settings', $safe_settings );
+				if ( ! $allow_executable && array_key_exists( 'template_interactions', $safe_settings ) ) {
+					$safe_settings['template_interactions'] = $this->filter_import_interactions(
+						$safe_settings['template_interactions'],
+						'template_interactions',
+						$dropped_interactions
+					);
+				}
+				if ( is_array( $safe_settings['template_interactions'] ?? null ) ) {
+					$safe_settings['template_interactions'] = $this->remap_popup_references( $safe_settings['template_interactions'], '@self', $template_id );
+				}
+
+				$existing_settings = get_post_meta( $template_id, '_bricks_template_settings', true );
+				if ( is_array( $existing_settings ) ) {
+					$safe_settings = array_replace( $existing_settings, $safe_settings );
+				}
+				update_post_meta( $template_id, '_bricks_template_settings', wp_slash( $safe_settings ) );
 			}
 		}
 
 		// Merge global classes if present.
 		$class_summary = array();
 		if ( ! empty( $data['globalClasses'] ) && is_array( $data['globalClasses'] ) ) {
-			$class_summary = $this->merge_imported_global_classes( $data['globalClasses'] );
+			$class_summary = $this->merge_imported_global_classes( $data['globalClasses'], $allow_executable, $dropped_interactions );
 		}
 
+		$verification = $this->build_persistence_response( $persistence, false );
 		$result = array(
 			'template_id'    => $template_id,
 			'title'          => get_the_title( $template_id ),
 			'template_type'  => $template_type,
 			'elements_count' => count( $content ),
 			'global_classes' => $class_summary,
-			'persistence'    => $this->build_persistence_response( $persistence, false ),
+			'persistence'    => array_diff_key( $verification, [ 'warnings' => true ] ),
 		);
+		if ( ! empty( $verification['warnings'] ) ) {
+			$result['warnings'] = $verification['warnings'];
+		}
 
 		if ( ! empty( $stripped_js_keys ) ) {
-			$result['warnings'] = array(
-				sprintf(
-					'Stripped JS-capable page settings keys (%s) because dangerous actions mode is disabled. Enable in Settings > LC Bricks MCP to allow.',
-					implode( ', ', $stripped_js_keys )
-				),
+			$result['warnings'][] = sprintf(
+				'Stripped JS-capable page settings keys (%s) because dangerous actions mode is disabled. Enable in Settings > LC Bricks MCP to allow.',
+				implode( ', ', $stripped_js_keys )
 			);
+		}
+
+		if ( ! empty( $dropped_template_settings ) ) {
+			$result['warnings'][] = sprintf(
+				/* translators: %s: Dropped template setting key names */
+				__( 'Dropped unsupported template settings: %s.', 'lc-bricks-mcp' ),
+				implode( ', ', $dropped_template_settings )
+			);
+		}
+
+		if ( $dropped_interactions ) {
+			$result['warnings'][] = sprintf(
+				/* translators: %s: Paths to dropped interactions and fields */
+				__( 'Removed interaction rows or fields because Dangerous Actions is disabled: %s.', 'lc-bricks-mcp' ),
+				implode( ', ', array_column( $dropped_interactions, 'path' ) )
+			);
+		}
+
+		if ( $dropped_template_settings || $dropped_interactions ) {
+			$result['dropped_template_settings'] = array_merge( $dropped_template_settings, $dropped_interactions );
 		}
 
 		return $result;
@@ -8350,9 +9076,11 @@ class BricksService {
 	 * Merge global classes during template import.
 	 *
 	 * @param array<int, array<string, mixed>> $import_classes Array of global class objects.
+	 * @param bool                            $allow_executable Whether Dangerous Actions is enabled.
+	 * @param array                           $dropped_interactions Receives paths and reasons for discarded interactions.
 	 * @return array<string, array<int, string>> Summary with added and skipped class names.
 	 */
-	private function merge_imported_global_classes( array $import_classes ): array {
+	private function merge_imported_global_classes( array $import_classes, bool $allow_executable, array &$dropped_interactions ): array {
 		$existing       = get_option( 'bricks_global_classes', array() );
 		$existing_names = array_column( $existing, 'name' );
 		$existing_ids   = array_column( $existing, 'id' );
@@ -8361,7 +9089,7 @@ class BricksService {
 		$added   = array();
 		$skipped = array();
 
-		foreach ( $import_classes as $class ) {
+		foreach ( $import_classes as $index => $class ) {
 			if ( empty( $class['name'] ) ) {
 				continue;
 			}
@@ -8369,6 +9097,19 @@ class BricksService {
 			if ( in_array( $class['name'], $existing_names, true ) ) {
 				$skipped[] = $class['name'];
 				continue;
+			}
+
+			$settings = $class['settings'] ?? [];
+			if ( ! $allow_executable && is_array( $settings ) && array_key_exists( '_interactions', $settings ) ) {
+				$identifier = $class['id'] ?? '';
+				if ( ! is_string( $identifier ) || '' === $identifier ) {
+					$identifier = is_string( $class['name'] ) ? $class['name'] : $index;
+				}
+				$class['settings']['_interactions'] = $this->filter_import_interactions(
+					$settings['_interactions'],
+					'global_classes.' . $identifier . '.settings._interactions',
+					$dropped_interactions
+				);
 			}
 
 			// Regenerate ID to prevent collisions.
