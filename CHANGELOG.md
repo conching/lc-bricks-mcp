@@ -6,6 +6,60 @@ Library Creative fork of [`cristianuibar/bricks-mcp`](https://github.com/cristia
 v1.5.1 and remains licensed under GPL-2.0-or-later, retaining the original
 copyright (© 2025 BUFF UP MEDIA S.R.L., author Uibar Ion-Cristian).
 
+## [2.4.0] — 2026-12-08
+
+### Added
+
+- Add allowlisted WordPress option reads and writes, bulk comment and ping
+  status updates with a dry run, and installed theme inventory. Site option
+  writes and bulk discussion writes require Dangerous Actions.
+- Report the running connector version, registered action lists, and an action
+  schema hash in site info. Include the connector version in diagnostics.
+- Document the Bricks form save-submission action and expose its global switch
+  in general settings. Warn on element saves when the switch is off.
+
+### Fixed
+
+- Save Bricks robots directives as a list and resolve sharing images to media
+  library image objects. Flag legacy values with the wrong shape and check
+  published pages after SEO changes, reverting writes on render failure.
+- Write and resolve native template conditions with IDs, warn about legacy
+  conditions, and clear inherited conditions on duplicates.
+- Preserve supported popup settings on import and report discarded keys.
+  Popup interactions that refer to the template itself use `@self` in the new
+  `portable: true` export and are remapped on MCP import; the default export
+  stays compatible with the native Bricks importer.
+- Store template conditions in the list shapes Bricks reads, apply exclusion
+  conditions before ranking, and drop executable popup interactions on import
+  unless Dangerous Actions is on.
+- The SEO render check only decides a rollback from the edited page's own
+  response, restores the exact earlier settings (or removes a new row), leaves
+  concurrent edits alone, fails when a write did not persist, accepts only
+  image attachments as sharing images, and reports dynamic sharing images.
+- Permalink changes accept only registered rewrite tags with `%postname%` or
+  `%post_id%`, and a request with any invalid option writes nothing. Bulk
+  discussion updates change only the comment and ping columns (post content is
+  untouched); purge full-page caches afterwards, since `save_post` does not run.
+- With Dangerous Actions off, imported interactions (template, element and
+  global-class) keep only actions that cannot run code, with static safe
+  attribute names and no dynamic-data tags; every dropped row is reported.
+- Template term conditions must be `taxonomy::id` (or `taxonomy::all` for
+  archives); `includeChildren` is stored as Bricks' `idsIncludeChildren`, and
+  template resolution uses Bricks' scores and tie-break.
+- Settings writers refuse revision IDs and posts with duplicate settings
+  rows, keep the cache buster across same-page redirects, and roll back only a
+  write this call made that is still stored unchanged. Permalink structures
+  with a query string or fragment are rejected.
+
+### Known limits
+
+- If a WordPress sanitizer rewrites or reorders saved page settings, a failed
+  render check reports an error instead of reverting; revert by hand.
+- A concurrent insert can race the duplicate-settings-row check.
+- A dropped interaction's reported path can be imprecise for nested imports.
+- The condition schema still lists legacy archive aliases, and header and
+  footer templates export their elements under `content`.
+
 ## [2.3.5] — 2026-11-04
 
 ### Fixed

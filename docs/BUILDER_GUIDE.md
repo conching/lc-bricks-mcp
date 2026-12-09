@@ -1498,7 +1498,10 @@ Move templates and design systems between Bricks sites programmatically.
 
 ### Template Export
 
-Use `template:export` with a `template_id` to get the full template as Bricks-compatible JSON. The export includes title, templateType, content (element array), pageSettings, and templateSettings.
+Use `template:export` with a `template_id` to get the template as JSON. The export includes `title`, `templateType`, `content` (the element array), `pageSettings`, and `templateSettings`.
+
+- The default export keeps numeric popup IDs for the native Bricks importer or the MCP importer. Both importers preserve those references, so check that the IDs identify the intended popups on the destination site.
+- Set `portable: true` to write `@self` in element and popup interactions that reference the exported template. Use the MCP importer (`template:import` or `template:import_url`) to resolve `@self` to the new template ID.
 
 Set `include_classes: true` to bundle the global classes referenced by the template's elements. Only classes actually used in the template are included (not all site classes).
 

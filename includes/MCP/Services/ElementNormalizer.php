@@ -457,6 +457,7 @@ class ElementNormalizer {
 
 	/**
 	 * Replace exact element-ID references in nested settings.
+	 * Template IDs point to WordPress posts, so leave them for template import.
 	 *
 	 * @param array<string|int, mixed> $values Nested settings.
 	 * @param array<string, string>     $id_map Old-to-new ID map.
@@ -466,7 +467,7 @@ class ElementNormalizer {
 		foreach ( $values as $key => $value ) {
 			if ( is_array( $value ) ) {
 				$values[ $key ] = $this->replace_id_references( $value, $id_map );
-			} elseif ( is_string( $value ) && isset( $id_map[ $value ] ) ) {
+			} elseif ( 'templateId' !== $key && is_string( $value ) && isset( $id_map[ $value ] ) ) {
 				$values[ $key ] = $id_map[ $value ];
 			}
 		}

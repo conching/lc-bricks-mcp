@@ -16,6 +16,7 @@ use LCBricksMCP\MCP\Services\ElementIdGenerator;
 use LCBricksMCP\MCP\Services\MediaService;
 use LCBricksMCP\MCP\Services\MenuService;
 use LCBricksMCP\MCP\Services\SchemaGenerator;
+use LCBricksMCP\MCP\Services\SiteSettingsService;
 use LCBricksMCP\MCP\Services\ValidationService;
 use LCBricksMCP\Plugin;
 
@@ -80,6 +81,9 @@ final class Router {
 	 */
 	private MenuService $menu_service;
 
+	/** WordPress site settings service. */
+	private SiteSettingsService $site_settings_service;
+
 	/**
 	 * Constructor.
 	 */
@@ -88,8 +92,9 @@ final class Router {
 		$this->validation_service = new ValidationService( $this->schema_generator );
 		$this->bricks_service     = new BricksService();
 		$this->bricks_service->set_validation_service( $this->validation_service );
-		$this->media_service = new MediaService();
-		$this->menu_service  = new MenuService();
+		$this->media_service         = new MediaService();
+		$this->menu_service          = new MenuService();
+		$this->site_settings_service = new SiteSettingsService();
 
 		$this->register_default_tools();
 
@@ -121,7 +126,7 @@ final class Router {
 		// Get site info tool.
 		$this->register_tool(
 			'get_site_info',
-			__( "Get WordPress site information.\n\nActions:\n- info: Basic site info (default)\n- diagnose: Run connection diagnostics (REST API, App Passwords, security plugins, hosting provider, MCP endpoint)", 'lc-bricks-mcp' ),
+			__( "Get WordPress site information.\n\nActions:\n- info: Site details and deployed connector version, action lists and schema hash (default)\n- diagnose: Run connection diagnostics (REST API, App Passwords, security plugins, hosting provider, MCP endpoint)", 'lc-bricks-mcp' ),
 			array(
 				'type'       => 'object',
 				'properties' => array(
@@ -138,18 +143,18 @@ final class Router {
 		// WordPress consolidated tool (replaces get_posts, get_post, get_users, get_plugins).
 		$this->register_tool(
 			'wordpress',
-			__( "Query WordPress data.\n\nActions:\n- get_posts: List published posts (optional: post_type, posts_per_page, orderby, order)\n- get_post: Get single post/page by ID (requires: id)\n- get_users: List users (no required params)\n- get_plugins: List plugins (no required params)", 'lc-bricks-mcp' ),
+			__( "Query WordPress data and manage launch settings.\n\nActions:\n- get_posts: List published posts (optional: post_type, posts_per_page, orderby, order)\n- get_post: Get single post/page by ID (requires: id)\n- get_users: List users (no required params)\n- get_plugins: List plugins (no required params)\n- get_options: Read allowlisted site options (optional: keys; requires manage_options)\n- update_options: Update allowlisted site options (requires: options, manage_options and Dangerous Actions; blog_public also requires confirm: true)\n- set_comment_status: Preview or bulk-update discussion status (requires: comment_status or ping_status; optional: post_type, ids, dry_run, limit). Each post requires edit_post permission. Writes require dry_run: false and Dangerous Actions.\n- get_themes: List installed themes and identify the active theme (requires switch_themes)", 'lc-bricks-mcp' ),
 			array(
 				'type'       => 'object',
 				'properties' => array(
 					'action'         => array(
 						'type'        => 'string',
-						'enum'        => array( 'get_posts', 'get_post', 'get_users', 'get_plugins' ),
+						'enum'        => array( 'get_posts', 'get_post', 'get_users', 'get_plugins', 'get_options', 'update_options', 'set_comment_status', 'get_themes' ),
 						'description' => __( 'Action to perform', 'lc-bricks-mcp' ),
 					),
 					'post_type'      => array(
 						'type'        => 'string',
-						'description' => __( 'Post type to query (get_posts: default post)', 'lc-bricks-mcp' ),
+						'description' => __( 'Post type (get_posts and set_comment_status: default post)', 'lc-bricks-mcp' ),
 					),
 					'posts_per_page' => array(
 						'type'        => 'integer',
@@ -184,6 +189,46 @@ final class Router {
 					'include_pii'    => array(
 						'type'        => 'boolean',
 						'description' => __( 'Include sensitive fields (email, login). Warning: data may be logged by AI services. (get_users: default false)', 'lc-bricks-mcp' ),
+					),
+					'keys'           => array(
+						'type'        => 'array',
+						'items'       => array( 'type' => 'string' ),
+						'description' => __( 'Options to read. Omit to read all allowed keys: permalink_structure, blogdescription, blog_public, default_comment_status, default_ping_status, admin_email, blogname, home, siteurl. (get_options)', 'lc-bricks-mcp' ),
+					),
+					'options'        => array(
+						'type'        => 'object',
+						'description' => __( 'Option values to update: permalink_structure (empty for plain, or a path starting with / without a query or fragment, using only registered rewrite tags and including %postname% or %post_id%. Old URLs need their own redirects), blogdescription (string), blog_public (0 or 1), default_comment_status and default_ping_status (open or closed). (update_options)', 'lc-bricks-mcp' ),
+					),
+					'confirm'        => array(
+						'type'        => 'boolean',
+						'description' => __( 'Required as true to change blog_public. (update_options)', 'lc-bricks-mcp' ),
+					),
+					'ids'            => array(
+						'type'        => 'array',
+						'items'       => array( 'type' => 'integer', 'minimum' => 1 ),
+						'description' => __( 'Explicit post IDs. Omit to select published posts of the requested type in ID order. (set_comment_status)', 'lc-bricks-mcp' ),
+					),
+					'comment_status' => array(
+						'type'        => 'string',
+						'enum'        => array( 'open', 'closed' ),
+						'description' => __( 'Comment status to set. (set_comment_status)', 'lc-bricks-mcp' ),
+					),
+					'ping_status'    => array(
+						'type'        => 'string',
+						'enum'        => array( 'open', 'closed' ),
+						'description' => __( 'Ping status to set. (set_comment_status)', 'lc-bricks-mcp' ),
+					),
+					'dry_run'        => array(
+						'type'        => 'boolean',
+						'default'     => true,
+						'description' => __( 'Preview changes by default. Pass false to write. (set_comment_status)', 'lc-bricks-mcp' ),
+					),
+					'limit'          => array(
+						'type'        => 'integer',
+						'minimum'     => 1,
+						'maximum'     => 500,
+						'default'     => 200,
+						'description' => __( 'Maximum posts to process. (set_comment_status)', 'lc-bricks-mcp' ),
 					),
 				),
 				'required'   => array( 'action' ),
@@ -358,7 +403,7 @@ final class Router {
 	/**
 	 * Tool: Get site info.
 	 *
-	 * @param array<string, mixed> $args Tool arguments (unused for this tool).
+	 * @param array<string, mixed> $args Tool arguments including optional 'action'.
 	 * @return array<string, mixed> Site information.
 	 */
 	public function tool_get_site_info( array $args ): array {
@@ -367,7 +412,7 @@ final class Router {
 		if ( 'diagnose' === $action ) {
 			$runner = new \LCBricksMCP\Admin\DiagnosticRunner();
 			$runner->register_defaults();
-			return $runner->run_all();
+			return array( 'connector' => array( 'version' => LC_BRICKS_MCP_VERSION ) ) + $runner->run_all();
 		}
 
 		// Default: return site info (existing behavior).
@@ -379,6 +424,23 @@ final class Router {
 			'version'     => get_bloginfo( 'version' ),
 			'charset'     => get_bloginfo( 'charset' ),
 			'timezone'    => wp_timezone_string(),
+			'connector'   => $this->get_connector_info(),
+		);
+	}
+
+	/** Report the same action enums as tools/list with a stable registry hash. */
+	private function get_connector_info(): array {
+		$actions = array();
+		foreach ( $this->get_available_tools() as $tool ) {
+			$actions[ $tool['name'] ] = $tool['inputSchema']['properties']['action']['enum'] ?? array();
+		}
+		ksort( $actions, SORT_STRING );
+
+		return array(
+			'name'             => 'lc-bricks-mcp',
+			'version'          => LC_BRICKS_MCP_VERSION,
+			'tool_schema_hash' => substr( hash( 'sha256', (string) wp_json_encode( $actions, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) ), 0, 12 ),
+			'actions'          => $actions,
 		);
 	}
 
@@ -689,7 +751,7 @@ final class Router {
 					),
 					'title'               => array(
 						'type'        => 'string',
-						'description' => __( 'Page/post title (create: required; update_meta: optional; update_seo: SEO title)', 'lc-bricks-mcp' ),
+						'description' => __( 'Page/post title (create: required; update_meta: optional; update_seo: SEO title). In Bricks native SEO, title sets documentTitle and Bricks appends " – <site name>" except on the static front page.', 'lc-bricks-mcp' ),
 					),
 					'elements'            => array(
 						'type'        => 'array',
@@ -721,15 +783,15 @@ final class Router {
 					),
 					'og_title'            => array(
 						'type'        => 'string',
-						'description' => __( 'Open Graph title (update_seo: optional)', 'lc-bricks-mcp' ),
+						'description' => __( 'Open Graph title (update_seo: optional). In Bricks native SEO, og:title comes from sharingTitle.', 'lc-bricks-mcp' ),
 					),
 					'og_description'      => array(
 						'type'        => 'string',
-						'description' => __( 'Open Graph description (update_seo: optional)', 'lc-bricks-mcp' ),
+						'description' => __( 'Open Graph description (update_seo: optional). In Bricks native SEO, og:description comes from sharingDescription.', 'lc-bricks-mcp' ),
 					),
 					'og_image'            => array(
 						'type'        => 'string',
-						'description' => __( 'Open Graph image URL (update_seo: optional)', 'lc-bricks-mcp' ),
+						'description' => __( 'Open Graph image URL (update_seo: optional). For Bricks native SEO, use a media library URL or an attachment ID as a string.', 'lc-bricks-mcp' ),
 					),
 					'twitter_title'       => array(
 						'type'        => 'string',
@@ -835,7 +897,7 @@ final class Router {
 		// Template consolidated tool (replaces list_templates, get_template_content, create_template, update_template, delete_template, duplicate_template).
 		$this->register_tool(
 			'template',
-			__( "Manage Bricks templates (headers, footers, sections, popups, etc.).\n\nActions:\n- list: List templates (optional: type, status, tag, bundle)\n- get: Get template with element content (requires: template_id)\n- create: Create template (requires: title, type; optional: elements, status, tags, bundles)\n- create_from_elements: Create a template by deep-copying a subtree of an existing page (requires: source_post_id, root_element_id; optional: title, type [default section], status). IDs are regenerated; response includes template_id and resulting root order.\n- insert_reference: Insert a template-reference element into a target page (requires: target_post_id, template_id; optional: parent_id [default '0'], position). Response includes the inserted element_id and the target page's resulting root order.\n- update: Update template metadata (requires: template_id; optional: title, status, type, tags, bundles)\n- delete: Delete template (requires: template_id)\n- duplicate: Duplicate template (requires: template_id; optional: title)\n- get_popup_settings: Get popup display settings (requires: template_id; template must be type popup)\n- set_popup_settings: Set popup display settings (requires: template_id, settings; template must be type popup)\n- export: Export template as Bricks-compatible JSON (requires: template_id; optional: include_classes)\n- import: Import template from JSON data (requires: template_data)\n- import_url: Import template from remote URL (requires: url)", 'lc-bricks-mcp' ),
+			__( "Manage Bricks templates (headers, footers, sections, popups, etc.).\n\nActions:\n- list: List templates (optional: type, status, tag, bundle)\n- get: Get template with element content (requires: template_id)\n- create: Create template (requires: title, type; optional: elements, status, tags, bundles)\n- create_from_elements: Create a template by deep-copying a subtree of an existing page (requires: source_post_id, root_element_id; optional: title, type [default section], status). IDs are regenerated; response includes template_id and resulting root order.\n- insert_reference: Insert a template-reference element into a target page (requires: target_post_id, template_id; optional: parent_id [default '0'], position). Response includes the inserted element_id and the target page's resulting root order.\n- update: Update template metadata (requires: template_id; optional: title, status, type, tags, bundles)\n- delete: Delete template (requires: template_id)\n- duplicate: Duplicate template (requires: template_id; optional: title)\n- get_popup_settings: Get popup display settings (requires: template_id; template must be type popup)\n- set_popup_settings: Set popup display settings (requires: template_id, settings; template must be type popup)\n- export: Export template as JSON for template import (requires: template_id; optional: include_classes)\n- import: Import template from JSON data (requires: template_data)\n- import_url: Import template from remote URL (requires: url)", 'lc-bricks-mcp' ),
 			array(
 				'type'       => 'object',
 				'properties' => array(
@@ -910,7 +972,7 @@ final class Router {
 					),
 					'conditions'  => array(
 						'type'        => 'array',
-						'description' => __( 'Array of Bricks condition objects (create: optional)', 'lc-bricks-mcp' ),
+						'description' => __( 'Array of Bricks condition objects with "main" and type-specific fields. IDs are added when omitted (create: optional).', 'lc-bricks-mcp' ),
 					),
 					'settings'    => array(
 						'type'        => 'object',
@@ -920,9 +982,13 @@ final class Router {
 						'type'        => 'boolean',
 						'description' => __( 'Include used global classes in export (export: optional, default false)', 'lc-bricks-mcp' ),
 					),
+					'portable'    => array(
+						'type'        => 'boolean',
+						'description' => __( 'Export with "@self" in popup self-references for the MCP importer. The default preserves numeric IDs for the native Bricks or MCP importer (export: optional, default false).', 'lc-bricks-mcp' ),
+					),
 					'template_data' => array(
 						'type'        => 'object',
-						'description' => __( 'Template JSON data to import (import: required). Must contain title (string) and content (array of Bricks elements). Optional: templateType, pageSettings, templateSettings, globalClasses.', 'lc-bricks-mcp' ),
+						'description' => __( 'Template JSON data to import (import: required). Must contain title (string) and content (array of Bricks elements). Optional: templateType, pageSettings, templateSettings, globalClasses. The MCP importer resolves "@self" in element and popup interactions to the new template ID and preserves numeric references.', 'lc-bricks-mcp' ),
 					),
 					'url'         => array(
 						'type'        => 'string',
@@ -956,7 +1022,7 @@ final class Router {
 					),
 					'conditions'  => array(
 						'type'        => 'array',
-						'description' => __( 'Array of condition objects with "main" key and type-specific fields. Pass empty array to remove all conditions. (set: required)', 'lc-bricks-mcp' ),
+						'description' => __( 'Array of condition objects with "main" key and type-specific fields. IDs are added when omitted. Pass empty array to remove all conditions. (set: required)', 'lc-bricks-mcp' ),
 					),
 					'post_id'     => array(
 						'type'        => 'integer',
@@ -1601,7 +1667,7 @@ final class Router {
 	}
 
 	/**
-	 * Tool: WordPress dispatcher — routes to get_posts, get_post, get_users, get_plugins.
+	 * Tool: WordPress data and site settings dispatcher.
 	 *
 	 * @param array<string, mixed> $args Tool arguments including 'action'.
 	 * @return array<string, mixed>|\WP_Error Result data or error.
@@ -1610,10 +1676,14 @@ final class Router {
 		$action = $args['action'] ?? '';
 
 		$action_caps = array(
-			'get_posts'   => 'read',
-			'get_post'    => 'read',
-			'get_users'   => 'list_users',
-			'get_plugins' => 'activate_plugins',
+			'get_posts'          => 'read',
+			'get_post'           => 'read',
+			'get_users'          => 'list_users',
+			'get_plugins'        => 'activate_plugins',
+			'get_options'        => 'manage_options',
+			'update_options'     => 'manage_options',
+			'set_comment_status' => null, // Checks edit_post on each candidate.
+			'get_themes'         => 'switch_themes',
 		);
 
 		$required_cap = $action_caps[ $action ] ?? null;
@@ -1628,17 +1698,30 @@ final class Router {
 			);
 		}
 
+		$is_write = 'update_options' === $action || ( 'set_comment_status' === $action && false === ( $args['dry_run'] ?? true ) );
+		if ( $is_write && ! $this->bricks_service->is_dangerous_actions_enabled() ) {
+			return new \WP_Error(
+				'dangerous_actions_disabled',
+				__( 'Site options and bulk discussion writes require Dangerous Actions to be enabled in LC Bricks MCP settings.', 'lc-bricks-mcp' )
+			);
+		}
+
 		return match ( $action ) {
-			'get_posts'   => $this->tool_get_posts( $args ),
-			'get_post'    => $this->tool_get_post( $args ),
-			'get_users'   => $this->tool_get_users( $args ),
-			'get_plugins' => $this->tool_get_plugins( $args ),
-			default       => new \WP_Error(
+			'get_posts'          => $this->tool_get_posts( $args ),
+			'get_post'           => $this->tool_get_post( $args ),
+			'get_users'          => $this->tool_get_users( $args ),
+			'get_plugins'        => $this->tool_get_plugins( $args ),
+			'get_options'        => $this->site_settings_service->get_options( $args ),
+			'update_options'     => $this->site_settings_service->update_options( $args ),
+			'set_comment_status' => $this->site_settings_service->set_comment_status( $args ),
+			'get_themes'         => $this->site_settings_service->get_themes(),
+			default              => new \WP_Error(
 				'invalid_action',
 				sprintf(
-					/* translators: %s: Action name */
-					__( 'Invalid action "%s". Valid actions: get_posts, get_post, get_users, get_plugins', 'lc-bricks-mcp' ),
-					$action
+					/* translators: 1: Requested action name, 2: List of valid actions */
+					__( 'Invalid action "%1$s". Valid actions: %2$s', 'lc-bricks-mcp' ),
+					$action,
+					implode( ', ', array_keys( $action_caps ) )
 				)
 			),
 		};
@@ -2750,6 +2833,17 @@ final class Router {
 					'required_keys' => array( 'createPostType (post type slug)', 'createPostTitle (field ID)' ),
 					'optional_keys' => array( 'createPostContent (field ID)', 'createPostExcerpt (field ID)', 'createPostFeaturedImage (field ID)', 'createPostStatus (draft/publish)', 'createPostMeta (repeater: metaKey, metaValue, sanitizationMethod)', 'createPostTaxonomies (repeater: taxonomy, fieldId)' ),
 				),
+				'save-submission' => array(
+					'description'   => 'Store each submission in Bricks → Form Submissions; sends nothing',
+					'required_keys' => array(),
+					'optional_keys' => array(
+						'submissionFormName (string — display name)',
+						'submissionSaveIp (bool — set to true to store the IP address; omit to disable)',
+						'submissionMaxEntries (int — maximum stored entries; 0 or omitted for unlimited)',
+						'submissionDupEntries (repeater array of objects with row id and field_id; use a form field ID, or ip when saving IP addresses)',
+					),
+					'requires'      => 'Settings → General → Save form submissions in database (saveFormSubmissions) must be ON or the action stores nothing',
+				),
 				'custom'       => array(
 					'description'   => 'Custom action via bricks/form/custom_action hook',
 					'required_keys' => array(),
@@ -2799,6 +2893,17 @@ final class Router {
 					'htmlEmail'        => true,
 					'successMessage'   => 'Thank you! We will get back to you soon.',
 					'submitButtonText' => 'Send Message',
+				),
+				'save_and_email' => array(
+					'fields' => array(
+						array( 'id' => 'eml001', 'type' => 'email', 'label' => 'Email', 'required' => true ),
+						array( 'id' => 'msg001', 'type' => 'textarea', 'label' => 'Message', 'required' => true ),
+						array( 'id' => 'hny001', 'type' => 'text', 'label' => 'Leave this field empty', 'isHoneypot' => true ),
+					),
+					'actions'            => array( 'save-submission', 'email' ),
+					'submissionFormName' => 'Contact form',
+					'emailSubject'       => 'Contact form request',
+					'emailTo'            => 'admin_email',
 				),
 				'login_form'        => array(
 					'fields'           => array(
@@ -4035,7 +4140,7 @@ final class Router {
 		$result = array_merge( $result, $this->bricks_service->build_persistence_response( $persistence, ! empty( $args['return_persisted'] ) ) );
 
 		if ( ! empty( $warnings ) ) {
-			$result['warnings'] = $warnings;
+			$result['warnings'] = array_merge( $result['warnings'] ?? array(), $warnings );
 		}
 
 		return $result;
@@ -4283,9 +4388,9 @@ final class Router {
 	}
 
 	/**
-	 * Tool: Export a template as Bricks-compatible JSON.
+	 * Tool: Export a template as JSON for template import.
 	 *
-	 * @param array<string, mixed> $args Tool arguments with 'template_id' and optional 'include_classes'.
+	 * @param array<string, mixed> $args Tool arguments with 'template_id' and optional 'include_classes' and 'portable'.
 	 * @return array<string, mixed>|\WP_Error Export data or error.
 	 */
 	private function tool_export_template( array $args ): array|\WP_Error {
@@ -4299,8 +4404,9 @@ final class Router {
 		}
 
 		$include_classes = ! empty( $args['include_classes'] );
+		$portable        = true === ( $args['portable'] ?? false );
 
-		return $this->bricks_service->export_template( (int) $template_id, $include_classes );
+		return $this->bricks_service->export_template( (int) $template_id, $include_classes, $portable );
 	}
 
 	/**
@@ -5104,7 +5210,8 @@ final class Router {
 			);
 		}
 
-		$result = $this->bricks_service->apply_class_to_elements( $post_id, $class['id'], $element_ids );
+		$persistence = null;
+		$result      = $this->bricks_service->apply_class_to_elements( $post_id, $class['id'], $element_ids, $persistence );
 
 		if ( is_wp_error( $result ) ) {
 			return $result;
@@ -5116,7 +5223,7 @@ final class Router {
 			'styles'     => $class['settings'] ?? $class['styles'] ?? array(), // predecessor patch
 			'applied_to' => $element_ids,
 			'post_id'    => $post_id,
-		);
+		) + array_intersect_key( $persistence, array( 'warnings' => true ) );
 	}
 
 	/**
@@ -5438,7 +5545,8 @@ final class Router {
 			);
 		}
 
-		$result = $this->bricks_service->remove_class_from_elements( $post_id, $class['id'], $element_ids );
+		$persistence = null;
+		$result      = $this->bricks_service->remove_class_from_elements( $post_id, $class['id'], $element_ids, $persistence );
 
 		if ( is_wp_error( $result ) ) {
 			return $result;
@@ -5450,7 +5558,7 @@ final class Router {
 			'styles'       => $class['settings'] ?? $class['styles'] ?? array(), // predecessor patch
 			'removed_from' => $element_ids,
 			'post_id'      => $post_id,
-		);
+		) + array_intersect_key( $persistence, array( 'warnings' => true ) );
 	}
 
 	/**
